@@ -1,20 +1,15 @@
 # Workflow Approval Engine
 
-A durable manual approval workflow for consequential automated actions. A human
-decision is recorded synchronously and atomically; approved work is placed in a
-PostgreSQL transactional outbox and executed by a separate worker.
+Suppose a support tool prepares a refund, but a teammate has to review it first.
+The reviewer shouldn't have to click Approve again just because a downstream
+service is slow. This project shows how to make the review durable and let a
+worker handle delivery separately.
 
-The supported state transitions remain:
-
-```text
-PENDING -> APPROVED
-PENDING -> REJECTED
-```
-
-Every create and decision writes the existing audit log. Approval also creates
-an execution job in the same database transaction. Submission can come from the
-browser, another application, or the optional AI-action client API; the product
-remains a human approval workflow.
+Try it with a proposed refund in the UI: submit a request, open its detail page,
+and approve or reject it. Both decisions are final and logged. Approval queues
+an event; rejection queues nothing.
+The demo doesn't issue refunds or run proposed actions. It can POST a small
+approval notification to a receiver you configure.
 
 ## Quick start
 
@@ -44,9 +39,12 @@ Manual UI / API client
 
 The API locks a pending workflow and commits its approval state, audit entry,
 and `execution_jobs` row together. Workers claim due rows with PostgreSQL
-`FOR UPDATE SKIP LOCKED`. A lease recovers abandoned claims, while the unique
-idempotency key on `execution_results` prevents a successful effect from being
-recorded twice. Failed jobs retry after 1 and 2 seconds and become
+`FOR UPDATE SKIP LOCKED`. A worker that wakes up after its lease expires
+can't start a delivery, even if no replacement has claimed the job yet. The
+worker holds the job row lock while it calls the receiver: a slow request holds
+a database transaction open, but doesn't hold up the reviewer. A unique key
+prevents duplicate local result rows, not duplicate webhook deliveries. By
+default, failed jobs retry after 1 and 2 seconds and are marked
 `DEAD_LETTERED` on the third failed attempt.
 
 ## API
@@ -97,7 +95,7 @@ workflow and job IDs, with a stable `Idempotency-Key` header. Non-2xx responses
 and connection errors trigger bounded retries. Redirects are disabled. No
 proposal payload is transmitted. Without a URL, execution remains a local demo.
 
-Delivery is at-least-once within the retry budget, not exactly-once: if a
+Delivery is attempted up to three times, not guaranteed or exactly-once: if a
 receiver processes a request but the worker crashes before committing, the
 receiver can see the same key again. Receivers must deduplicate it. Do not
 expose this unauthenticated demo API to untrusted users.
@@ -109,8 +107,10 @@ python -m pytest tests -v
 cd frontend && npm run lint && npm run build
 ```
 
-The focused backend tests cover transactional rollback, two-worker claiming,
-bounded retries/dead-lettering, once-only successful completion, and the
+The PostgreSQL suite sends eight approvals at once through the HTTP endpoint,
+then runs the worker and checks that one job completes. Other tests cover
+transactional rollback, two-worker claiming,
+bounded retries/dead-lettering, one local completion record, and the
 existing AI-action decision guard. The execution tests also exercise expired
 leases, stale worker claims, and a loopback HTTP receiver. CI runs the execution
 suite against both SQLite and PostgreSQL; locally set `TEST_POSTGRES_URL` to

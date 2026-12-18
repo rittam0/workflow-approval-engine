@@ -1,7 +1,7 @@
 """PostgreSQL-backed execution job claiming and idempotent processing."""
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import timedelta, timezone
 import uuid
 import os
 
@@ -88,7 +88,7 @@ def claim_next_job(db: Session, lease_seconds: float = 30) -> ClaimedJob | None:
             )
         )
         db.commit()
-        return ClaimedJob(id=job.id, claim_token=token)
+        return ClaimedJob(id=candidate.id, claim_token=token)
 
 
 def process_claimed_job(
@@ -109,6 +109,16 @@ def process_claimed_job(
         or job.status != PROCESSING
         or job.claim_token != claimed.claim_token
     ):
+        db.rollback()
+        return "skipped"
+
+    # A token alone is not permission to start: the lease may have expired
+    # while this worker was paused, before another worker reclaimed the job.
+    # SQLite returns naive datetimes even for DateTime(timezone=True).
+    lease_deadline = job.available_at
+    if lease_deadline.tzinfo is None:
+        lease_deadline = lease_deadline.replace(tzinfo=timezone.utc)
+    if lease_deadline <= utcnow():
         db.rollback()
         return "skipped"
 
