@@ -30,55 +30,62 @@ def claim_next_job(db: Session, lease_seconds: float = 30) -> ClaimedJob | None:
     routine safe in SQLite-backed tests, where row-level locking is unavailable.
     """
 
-    # SQLite has no row-level SKIP LOCKED support. Its write lock provides a
-    # deterministic serialized equivalent for the lightweight test suite.
-    if db.bind is not None and db.bind.dialect.name == "sqlite":
-        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    while True:
+        # SQLite has no row-level SKIP LOCKED support. Its write lock provides a
+        # deterministic serialized equivalent for the lightweight test suite.
+        if db.bind is not None and db.bind.dialect.name == "sqlite":
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
 
-    now = utcnow()
-    eligible = or_(
-        and_(ExecutionJob.status == PENDING, ExecutionJob.available_at <= now),
-        and_(ExecutionJob.status == PROCESSING, ExecutionJob.available_at <= now),
-    )
-    candidate = (
-        db.query(ExecutionJob.id)
-        .filter(eligible)
-        .order_by(ExecutionJob.available_at, ExecutionJob.created_at)
-        .with_for_update(skip_locked=True)
-        .first()
-    )
-    if candidate is None:
-        db.rollback()
-        return None
-
-    token = uuid.uuid4()
-    claimed = db.execute(
-        update(ExecutionJob)
-        .where(ExecutionJob.id == candidate.id, eligible)
-        .values(
-            status=PROCESSING,
-            attempt_count=ExecutionJob.attempt_count + 1,
-            claim_token=token,
-            claimed_at=now,
-            available_at=now + timedelta(seconds=lease_seconds),
+        now = utcnow()
+        eligible = or_(
+            and_(ExecutionJob.status == PENDING, ExecutionJob.available_at <= now),
+            and_(ExecutionJob.status == PROCESSING, ExecutionJob.available_at <= now),
         )
-    )
-    if claimed.rowcount != 1:
-        db.rollback()
-        return None
-
-    job = db.query(ExecutionJob).filter(ExecutionJob.id == candidate.id).one()
-    db.add(
-        ExecutionEvent(
-            job_id=job.id,
-            workflow_id=job.workflow_id,
-            event_type="ATTEMPT_STARTED",
-            attempt=job.attempt_count,
-            detail="Job claimed by worker",
+        candidate = (
+            db.query(ExecutionJob.id, ExecutionJob.attempt_count)
+            .filter(eligible)
+            .order_by(ExecutionJob.available_at, ExecutionJob.created_at)
+            .with_for_update(skip_locked=True)
+            .first()
         )
-    )
-    db.commit()
-    return ClaimedJob(id=job.id, claim_token=token)
+        if candidate is None:
+            db.rollback()
+            return None
+
+        # An expired final claim must not be executed a fourth time.
+        if candidate.attempt_count >= MAX_ATTEMPTS:
+            job = db.query(ExecutionJob).filter(ExecutionJob.id == candidate.id).one()
+            _record_failure(db, job, RuntimeError("execution lease expired after final attempt"), 0)
+            continue
+
+        token = uuid.uuid4()
+        claimed = db.execute(
+            update(ExecutionJob)
+            .where(ExecutionJob.id == candidate.id, eligible)
+            .values(
+                status=PROCESSING,
+                attempt_count=ExecutionJob.attempt_count + 1,
+                claim_token=token,
+                claimed_at=now,
+                available_at=now + timedelta(seconds=lease_seconds),
+            )
+        )
+        if claimed.rowcount != 1:
+            db.rollback()
+            return None
+
+        job = db.query(ExecutionJob).filter(ExecutionJob.id == candidate.id).one()
+        db.add(
+            ExecutionEvent(
+                job_id=job.id,
+                workflow_id=job.workflow_id,
+                event_type="ATTEMPT_STARTED",
+                attempt=job.attempt_count,
+                detail="Job claimed by worker",
+            )
+        )
+        db.commit()
+        return ClaimedJob(id=job.id, claim_token=token)
 
 
 def process_claimed_job(
