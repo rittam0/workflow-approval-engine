@@ -130,3 +130,40 @@ def test_success_completes_once(sessions):
             .count()
             == 1
         )
+
+
+def test_expired_claims_exhaust_attempt_budget(sessions):
+    workflow_id = approve(sessions)
+    claims = []
+    for _attempt in range(3):
+        with sessions() as db:
+            claimed = claim_next_job(db, lease_seconds=0)
+            assert claimed is not None
+            claims.append(claimed)
+    with sessions() as db:
+        assert claim_next_job(db) is None
+    with sessions() as db:
+        job = db.query(ExecutionJob).filter_by(workflow_id=workflow_id).one()
+        assert job.status == DEAD_LETTERED
+        assert job.attempt_count == 3
+        assert job.claim_token is None
+        assert db.query(ExecutionEvent).filter_by(
+            job_id=job.id, event_type="DEAD_LETTERED"
+        ).count() == 1
+        for claimed in claims:
+            assert process_claimed_job(db, claimed) == "skipped"
+        assert db.query(ExecutionResult).filter_by(workflow_id=workflow_id).count() == 0
+
+
+def test_reclaimed_job_rejects_stale_worker(sessions):
+    workflow_id = approve(sessions)
+    with sessions() as db:
+        stale = claim_next_job(db, lease_seconds=0)
+    with sessions() as db:
+        fresh = claim_next_job(db)
+    assert stale.id == fresh.id
+    assert stale.claim_token != fresh.claim_token
+    with sessions() as db:
+        assert process_claimed_job(db, stale) == "skipped"
+        assert process_claimed_job(db, fresh) == "completed"
+        assert db.query(ExecutionResult).filter_by(workflow_id=workflow_id).count() == 1
