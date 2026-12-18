@@ -44,6 +44,7 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://postgres:postgres@db:5432/workflows}
+      EXECUTION_WEBHOOK_URL: ${EXECUTION_WEBHOOK_URL:-}
       WORKER_POLL_SECONDS: ${WORKER_POLL_SECONDS:-0.25}
       WORKER_BACKOFF_BASE_SECONDS: ${WORKER_BACKOFF_BASE_SECONDS:-1}
 

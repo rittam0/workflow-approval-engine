@@ -33,7 +33,11 @@ Idempotent execution result + execution event
 The separate worker polls PostgreSQL directly. Concurrent workers skip locked
 rows. Each claim increments `attempt_count` and carries a token and lease, so a
 terminated worker's job becomes claimable again. A unique idempotency key on the
-durable execution result prevents duplicate successful effects.
+durable execution result prevents duplicate local completion records.
+An optional operator-configured HTTP receiver receives approval notifications
+with the same idempotency key on retries. External effects are not exactly-once:
+the receiver must deduplicate retries after ambiguous failures. The worker holds
+the job row lock during the bounded HTTP request and completion transaction.
 
 Failures use bounded exponential backoff. Attempts one and two create
 `RETRY_SCHEDULED` events; attempt three creates a `DEAD_LETTERED` event. The
