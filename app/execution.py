@@ -3,6 +3,9 @@
 from dataclasses import dataclass
 from datetime import timedelta
 import uuid
+import os
+
+import httpx
 
 from sqlalchemy import and_, or_, update
 from sqlalchemy.orm import Session
@@ -156,6 +159,29 @@ def queue_depth(db: Session) -> int:
 def _execute_downstream(job: ExecutionJob) -> None:
     if job.simulate_failure:
         raise RuntimeError("simulated downstream failure")
+
+    # Only an operator-configured destination is allowed; request payloads
+    # cannot select URLs. No proposal contents or credentials are sent.
+    url = os.environ.get("EXECUTION_WEBHOOK_URL", "").strip()
+    if not url:
+        return
+    try:
+        response = httpx.post(
+            url,
+            json={
+                "event": "workflow.approved",
+                "workflow_id": str(job.workflow_id),
+                "job_id": str(job.id),
+            },
+            headers={"Idempotency-Key": job.idempotency_key},
+            timeout=5.0,
+            follow_redirects=False,
+        )
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        raise RuntimeError(f"webhook returned HTTP {exc.response.status_code}") from None
+    except httpx.HTTPError:
+        raise RuntimeError("webhook delivery failed") from None
 
 
 def _record_failure(

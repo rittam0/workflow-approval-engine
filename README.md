@@ -89,6 +89,19 @@ recorded twice. Failed jobs retry after 1 and 2 seconds and become
    curl -sS http://localhost:9090/api/v1/query?query=execution_jobs_dead_lettered_total
    ```
 
+## Optional approval webhook
+
+Set `EXECUTION_WEBHOOK_URL` in the worker environment (or Compose `.env`)
+to a trusted receiver. The worker POSTs a `workflow.approved` event containing
+workflow and job IDs, with a stable `Idempotency-Key` header. Non-2xx responses
+and connection errors trigger bounded retries. Redirects are disabled. No
+proposal payload is transmitted. Without a URL, execution remains a local demo.
+
+Delivery is at-least-once within the retry budget, not exactly-once: if a
+receiver processes a request but the worker crashes before committing, the
+receiver can see the same key again. Receivers must deduplicate it. Do not
+expose this unauthenticated demo API to untrusted users.
+
 ## Verification
 
 ```bash
@@ -98,7 +111,10 @@ cd frontend && npm run lint && npm run build
 
 The focused backend tests cover transactional rollback, two-worker claiming,
 bounded retries/dead-lettering, once-only successful completion, and the
-existing AI-action decision guard.
+existing AI-action decision guard. The execution tests also exercise expired
+leases, stale worker claims, and a loopback HTTP receiver. CI runs the execution
+suite against both SQLite and PostgreSQL; locally set `TEST_POSTGRES_URL` to
+enable the isolated PostgreSQL cases.
 
 ## Benchmark
 
@@ -126,5 +142,6 @@ both API and worker.
 - The AI decision endpoint is a control-plane guard; connected callers must
   honor its result.
 - Schema creation uses SQLAlchemy metadata rather than a migration framework.
-- The included executor records a harmless durable result; a real downstream
-  integration must honor the supplied idempotency key.
+- Without a configured webhook, the executor only records a local result.
+  The optional webhook delivers approval notifications; it does not execute
+  the AI proposal itself or guarantee exactly-once external effects.
