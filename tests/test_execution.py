@@ -1,20 +1,23 @@
 """Focused transactional outbox and worker coordination tests."""
 
 from concurrent.futures import ThreadPoolExecutor
-import os
-import uuid
-from threading import Thread
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
+from threading import Barrier, Thread
+import uuid
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker
 
-from app import service
-from app.database import Base
+from app import execution, service, worker
+from app.database import Base, get_db
 from app.execution import DEAD_LETTERED, claim_next_job, process_claimed_job
 from app.models import AuditLog, ExecutionEvent, ExecutionJob, ExecutionResult, Workflow
+from app.routers.workflows import router as workflows_router
 
 
 @pytest.fixture(params=["sqlite", "postgresql"])
@@ -78,6 +81,45 @@ def test_approval_state_audit_and_job_are_atomic(sessions):
         assert db.get(Workflow, workflow_id).state == "PENDING"
         assert db.query(AuditLog).filter_by(workflow_id=workflow_id).count() == 1
         assert db.query(ExecutionJob).filter_by(workflow_id=workflow_id).count() == 0
+
+
+def test_concurrent_http_approvals_enqueue_one_job(sessions, monkeypatch):
+    if sessions.kw["bind"].dialect.name != "postgresql":
+        pytest.skip("Workflow row locking requires PostgreSQL")
+
+    def test_db():
+        with sessions() as db:
+            yield db
+
+    api = FastAPI()
+    api.include_router(workflows_router)
+    api.dependency_overrides[get_db] = test_db
+    monkeypatch.setattr(worker, "SessionLocal", sessions)
+    start = Barrier(8)
+
+    with TestClient(api) as client:
+        created = client.post("/workflows", json={"title": "Review refund", "owner_id": "support"})
+        assert created.status_code == 201
+        workflow_id = created.json()["id"]
+        path = f"/workflows/{workflow_id}"
+
+        def approve_at_once(index):
+            start.wait(timeout=10)
+            return client.post(f"{path}/approve", json={"actor_id": f"reviewer-{index}"}).status_code
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            assert sorted(pool.map(approve_at_once, range(8))) == [200] + [409] * 7
+
+        assert len(client.get(path).json()["audit_entries"]) == 2
+        assert client.get(f"{path}/execution-job").json()["status"] == "PENDING"
+        assert worker.run_once() == "completed"
+        assert worker.run_once() == "idle"
+        assert client.get(f"{path}/execution-job").json()["status"] == "COMPLETED"
+
+    with sessions() as db:
+        key = uuid.UUID(workflow_id)
+        assert db.query(ExecutionJob).filter_by(workflow_id=key).count() == 1
+        assert db.query(ExecutionResult).filter_by(workflow_id=key).count() == 1
 
 
 def test_two_workers_cannot_claim_or_execute_one_job_twice(sessions):
@@ -176,6 +218,29 @@ def test_expired_claims_exhaust_attempt_budget(sessions):
         for claimed in claims:
             assert process_claimed_job(db, claimed) == "skipped"
         assert db.query(ExecutionResult).filter_by(workflow_id=workflow_id).count() == 0
+
+
+def test_expired_worker_cannot_start_before_job_is_reclaimed(sessions, monkeypatch):
+    workflow_id = approve(sessions)
+    started = []
+    monkeypatch.setattr(execution, "_execute_downstream", lambda job: started.append(job.id))
+
+    with sessions() as db:
+        expired = claim_next_job(db, lease_seconds=0)
+    assert expired is not None
+
+    with sessions() as db:
+        assert process_claimed_job(db, expired) == "skipped"
+        assert not started
+        assert db.query(ExecutionResult).filter_by(workflow_id=workflow_id).count() == 0
+
+    with sessions() as db:
+        fresh = claim_next_job(db)
+    assert fresh is not None and fresh.claim_token != expired.claim_token
+    with sessions() as db:
+        assert process_claimed_job(db, fresh) == "completed"
+        assert started == [fresh.id]
+        assert db.query(ExecutionResult).filter_by(workflow_id=workflow_id).count() == 1
 
 
 def test_reclaimed_job_rejects_stale_worker(sessions):
